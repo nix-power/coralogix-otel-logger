@@ -218,6 +218,19 @@ class TestCoralogixOTelLogger:
             with pytest.raises(ValueError, match="App crashed!"):
                 with CoralogixOTelLogger(app_name="app", subsystem_name="sub"):
                     raise ValueError("App crashed!")
+            mock_flush.assert_not_called()
+    
+    @patch.dict(os.environ, {"CORALOGIX_API_KEY": "env-key"})
+    def test_context_manager_strict_mode_failure(self):
+        # Mock flush to simulate a complete network failure (returns False)
+        with patch.object(CoralogixOTelLogger, 'flush', return_value=False) as mock_flush:
+            
+            # The context manager should now explicitly raise a RuntimeError
+            with pytest.raises(RuntimeError, match="CRITICAL: Coralogix log export failed"):
+                with CoralogixOTelLogger(app_name="app", subsystem_name="sub", raise_on_failure=True):
+                    pass # Normal, successful application execution
+            
+            # Flush must have been attempted
             mock_flush.assert_called_once()
 
     # ==========================================
