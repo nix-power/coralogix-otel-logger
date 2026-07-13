@@ -1,9 +1,10 @@
 import os
 import sys
+import time
 import json
 import logging
 import atexit
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Union
 
 from opentelemetry import _logs as otel_logs
 from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
@@ -15,6 +16,7 @@ from .exceptions import CoralogixConfigurationError
 
 # Identify the core logging module's source file to safely skip it during stack traversal
 _srcfile = os.path.normcase(logging._srcfile) if hasattr(logging, '_srcfile') else None
+ExcInfoType = Union[bool, tuple, Exception, None]
 
 class _CallerMetadataFilter(logging.Filter):
     """
@@ -79,12 +81,14 @@ class CoralogixOTelLogger:
         domain: Optional[str] = None,
         log_level: str = "info",
         flush_delay_ms=5000,
-        cert_path: Optional[str] = None
+        cert_path: Optional[str] = None,
+        raise_on_failure: bool = False
     ):
         self.app_name = app_name
         self.subsystem_name = subsystem_name
         self.logger_name = logger_name or f"cx_{app_name}_{subsystem_name}"
         self.cert_path = cert_path
+        self.raise_on_failure = raise_on_failure
 
         effective_api_key = api_key or os.environ.get("CORALOGIX_API_KEY")
         if not effective_api_key:
@@ -155,10 +159,21 @@ class CoralogixOTelLogger:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        try:
-            self.flush()
-        except Exception:
-            pass
+        if exc_type is not None:
+            return False
+
+        flush_success = self.flush()
+
+        if not flush_success and self.raise_on_failure:
+            raise RuntimeError(
+                f"Coralogix log export failed or timed out for {self.app_name}/{self.subsystem_name}."
+            )
+
+        # Ensure resources are completely released
+        if hasattr(self, 'provider') and hasattr(self.provider, 'shutdown'):
+            self.provider.shutdown()
+
+        return True
 
     def __str__(self) -> str:
         return f"<Coralogix Logger | App: {self.app_name} | Subsystem: {self.subsystem_name} | Level: {self.log_level_repr}>"
@@ -176,7 +191,7 @@ class CoralogixOTelLogger:
             f")"
         )
 
-    def _log(self, msg: str, payload: Dict[str, Any], level: Optional[str] = None) -> None:
+    def _log(self, msg: str, payload: Dict[str, Any], level: Optional[str] = None, exc_info: ExcInfoType = None) -> None:
         """
         Routes the clean plaintext message to native handlers, while attaching the
         dynamic structured payload to the OTel attribute pipeline via native `extra`.
@@ -185,7 +200,7 @@ class CoralogixOTelLogger:
 
         try:
             json.dumps(payload)
-            self.logger.log(emit_level, msg, extra={"payload": payload})
+            self.logger.log(emit_level, msg, extra={"payload": payload}, exc_info=exc_info)
         except TypeError as e:
             fallback_extra = {
                 "payload": {
@@ -194,9 +209,9 @@ class CoralogixOTelLogger:
                     "app": self.app_name
                 }
             }
-            self.logger.error("Serialization Error", extra=fallback_extra)
+            self.logger.error("Serialization Error", extra=fallback_extra, exc_info=exc_info)
 
-    def _transform(self, level: str, msg: str, payload: Optional[Dict[str, Any]] = None) -> None:
+    def _transform(self, level: str, msg: str, payload: Optional[Dict[str, Any]] = None, exc_info: ExcInfoType = None) -> None:
         """
         Validates structure to eliminate platform rendering ambiguity and routes to _log.
         """
@@ -213,7 +228,7 @@ class CoralogixOTelLogger:
                 })
                 level = "ERROR"
 
-        self._log(msg, safe_payload, level=level)
+        self._log(msg, safe_payload, level=level, exc_info=exc_info)
 
     def debug(self, msg: str, payload: Optional[Dict[str, Any]] = None) -> None:
         self._transform("DEBUG", msg, payload)
@@ -224,12 +239,35 @@ class CoralogixOTelLogger:
     def warning(self, msg: str, payload: Optional[Dict[str, Any]] = None) -> None:
         self._transform("WARNING", msg, payload)
 
-    def error(self, msg: str, payload: Optional[Dict[str, Any]] = None) -> None:
-        self._transform("ERROR", msg, payload)
+    def error(self, msg: str, payload: Optional[Dict[str, Any]] = None, exc_info: ExcInfoType = None) -> None:
+        self._transform("ERROR", msg, payload, exc_info=exc_info)
 
-    def critical(self, msg: str, payload: Optional[Dict[str, Any]] = None) -> None:
-        self._transform("CRITICAL", msg, payload)
+    def critical(self, msg: str, payload: Optional[Dict[str, Any]] = None, exc_info: ExcInfoType = None) -> None:
+        self._transform("CRITICAL", msg, payload, exc_info=exc_info)
 
-    def flush(self) -> None:
-        if hasattr(self, 'provider') and hasattr(self.provider, 'force_flush'):
-            self.provider.force_flush()
+    def flush(self, max_attempts: int = 3, backoff_seconds: float = 2.0) -> bool:
+        """
+        Forces an immediate flush of the telemetry pipeline.
+        Retries up to `max_attempts` times if delivery fails.
+        Returns True if successful, False if all attempts fail.
+        """
+        if not (hasattr(self, 'provider') and hasattr(self.provider, 'force_flush')):
+            return True
+
+        for attempt in range(1, max_attempts + 1):
+            # Using timeout_millis=30000 gives each attempt a 30-second window
+            success = self.provider.force_flush(timeout_millis=30000)
+
+            if success:
+                return True
+
+            if attempt < max_attempts:
+                # Log a native Python warning so the developer sees the retry happening in their console
+                print(
+                    f"Coralogix flush attempt {attempt}/{max_attempts} failed. "
+                    f"Retrying in {backoff_seconds} seconds...",
+                    file=sys.stderr
+                )
+                time.sleep(backoff_seconds)
+
+        return False
