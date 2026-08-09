@@ -157,11 +157,15 @@ class CoralogixOTelLogger:
             self._otel_handler = LoggingHandler(level=self.log_level_int, logger_provider=self.provider)
             self.logger.addHandler(self._otel_handler)
 
-        # Attach directly to the ROOT logger to catch all background OTel, gRPC, and transport warnings/errors
-        self._error_capture = _OTelErrorCaptureHandler()
+        # Purge any stale error capture handlers and attach fresh instance to root logger
         root_logger = logging.getLogger()
-        if not any(isinstance(h, _OTelErrorCaptureHandler) for h in root_logger.handlers):
-            root_logger.addHandler(self._error_capture)
+        for h in list(root_logger.handlers):
+            if isinstance(h, _OTelErrorCaptureHandler):
+                root_logger.removeHandler(h)
+
+        self._error_capture = _OTelErrorCaptureHandler()
+        # Attach directly to the ROOT logger to catch all background OTel, gRPC, and transport warnings/errors
+        root_logger.addHandler(self._error_capture)
 
         # Safely flush upon normal script termination
         atexit.register(self.flush)
