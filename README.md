@@ -1,21 +1,20 @@
 # Coralogix OTel Logger
 
-A production-grade, highly resilient OpenTelemetry (OTel) logger for Python applications sending structured data to Coralogix via gRPC.
+A production-grade, highly resilient OpenTelemetry (OTel) logger for Python applications sending structured data directly to Coralogix via OTLP gRPC.
 
-Based on [Official Coralogix Documentation](https://coralogix.com/docs/integrations/sdks/python-sdk/)
-
-This package is designed to solve the common pitfalls of enterprise OTel deployments, acting as a drop-in integration that natively complements standard structured telemetry workflows without breaking existing console or file logs.
+Based on official [Coralogix Python OpenTelemetry SDK](https://coralogix.com/docs/integrations/sdks/python-sdk/) specifications.
 
 ---
 
 ## Why This Exists
 
-When deploying OTel in corporate environments, engineers typically run into critical infrastructure roadblocks. This logger handles them automatically:
+Standard logging implementations in containerized, CI/CD, or ephemeral Python environments frequently suffer from silent dropped logs, broken stack traces, or deadlocks. This SDK addresses those core challenges:
 
-1. **Additive Handler Architecture:** Instead of forcing you to manage two separate logging pipelines (one for `stdout` and one for Coralogix), this SDK seamlessly injects itself into any existing standard Python logger.
-2. **Deterministic Schemas via `extra`:** Raw JSON dumped to standard out causes mapping conflicts in database backends. This logger preserves clean, human-readable terminal output while routing deep structured metadata as OpenTelemetry attributes via Python's native `extra` mechanism.
-3. **Accurate Caller Metadata:** Solves the common "wrapper trap" by dynamically traversing execution stacks to bypass the SDK wrapper methods. Logs will accurately report the exact file, function, and line number of your application code, completely immune to interactive shells like Jupyter/IPython.
-4. **Global State Conflicts:** Safely guards OpenTelemetry singletons to prevent network leaks and duplication in containerized environments.
+1. **Persistent Service Architecture:** Avoids fragile context-manager (`with` statement) lifecycles. Initializes once as a background provider, allowing telemetry to stream asynchronously without continuously spinning up and destroying gRPC threads.
+2. **Explicit Network Verification:** Provides a deterministic `flush()` call that returns a `(success: bool, error_details: str)` tuple. If network delivery fails or times out, your script receives the exact underlying gRPC error string to halt pipelines or trigger critical security compliance alerts.
+3. **Additive Handler Integration:** Seamlessly attaches to existing Python `logging.Logger` instances. Keeps console output human-readable while streaming structured metadata as OpenTelemetry attributes via `extra`.
+4. **Accurate Caller Metadata:** Walks execution stacks dynamically (`_CallerMetadataFilter`) to bypass SDK wrapper frames. Logs accurately report the true file, function, and line number of your caller code, even inside IPython or Jupyter environments.
+5. **Background Error Interception:** Listens to internal OpenTelemetry warnings and errors during runtime, capturing background gRPC or network transport failures for full diagnostics upon flushing.
 
 ---
 
@@ -29,111 +28,153 @@ pip install coralogix-otel-logger
 
 ## Environment Configuration
 
-You can leverage native infrastructure environment variables to configure the SDK automatically:
+Configure the SDK using constructor parameters or standard infrastructure environment variables:
 
 | Environment Variable | Expected Values | Behavior |
 | :--- | :--- | :--- |
-| `CORALOGIX_API_KEY` | `str` (e.g., `cx-...`) | The private Send-Your-Data administrative token. Used automatically if `api_key` is omitted. |
-| `CORALOGIX_REGION` | `eu1`, `eu2`, `us1`, `us2`, `us3`, `ap1`, `ap2`, `ap3` | Automatically standardizes and resolves the target endpoint to `https://ingress.{region}.coralogix.com:443`. |
+| `CORALOGIX_API_KEY` | `str` (e.g., `cx-...`) | The private Send-Your-Data administrative token. Used automatically if `api_key` is omitted in the constructor. |
+| `CORALOGIX_REGION` | `eu1`, `eu2`, `us1`, `us2`, `us3`, `ap1`, `ap2`, `ap3` | Resolves the target endpoint automatically to `https://ingress.{region}.coralogix.com:443`. Defaults to `us1`. |
+
+---
+
+## Basic Usage & Delivery Verification
+
+Instantiate `CoralogixOTelLogger` once during application setup. For critical compliance steps or ephemeral scripts where delivery must be guaranteed before termination, call `.flush()` to verify the batch transmission.
+
+```python
+import sys
+from cxlogger import CoralogixOTelLogger
+
+# 1. Initialize the logger
+cx_logger = CoralogixOTelLogger(
+    app_name="ldap-manager",
+    subsystem_name="dynamic-approvers",
+    api_key="your-coralogix-token",
+    flush_delay_ms=5000
+)
+
+# 2. Emit structured log events
+audit_payload = {
+    "execution_context": {"environment": "production"},
+    "modified_groups": ["devops", "secops"],
+    "event_id": "MR-1042"
+}
+
+cx_logger.info(
+    "LDAP modifications audit for production completed successfully",
+    payload=audit_payload
+)
+
+# 3. Explicitly verify network delivery (Ideal for batch/CI jobs)
+flush_success, flush_error = cx_logger.flush()
+
+if not flush_success:
+    print(f"CRITICAL SECURITY COMPLIANCE FAULT: Audit log rejected.", file=sys.stderr)
+    print(f"Underlying Error: {flush_error}", file=sys.stderr)
+    sys.exit(1)
+```
 
 ---
 
 ## Integration Patterns
 
-Because this wrapper is non-destructive, your development team can adopt it using either a clean abstraction or pure zero-dependency Python code.
-
-### Pattern 1: The Unified Wrapper (Clean Syntax)
-Initialize the SDK targeting your application's existing logger name. The wrapper will safely adopt it. Your terminal stays clean, and Coralogix gets the rich `payload`.
+### Pattern 1: Direct SDK Instance
+Initialize the SDK targeting a specific logger name. Terminal output stays clean, while rich dictionary payloads stream directly to Coralogix as OTel attributes.
 
 ```python
 import logging
 from cxlogger import CoralogixOTelLogger
 
-# 1. Your standard corporate logging setup
+# Standard application logger setup
 logger = logging.getLogger("auth_service")
 logger.addHandler(logging.StreamHandler())
 
-# 2. Additive initialization targeting your exact logger
-with CoralogixOTelLogger(
-    app_name="ldap-mgr",
+# Bind Coralogix SDK to the exact same logger name
+cx_logger = CoralogixOTelLogger(
+    app_name="auth-api",
     subsystem_name="audit",
     logger_name="auth_service"
-) as cx_logger:
+)
 
-    audit_data = {"user": "alex_admin", "status": "verified"}
-
-    # Outputs clean text to terminal: "[INFO] Auth process completed"
-    # Streams structured JSON to Coralogix containing the audit_data attributes
-    cx_logger.info("Auth process completed", payload=audit_data)
+# Logs clean text to stdout AND sends rich structured telemetry to Coralogix
+cx_logger.info("User authenticated", payload={"user_id": "usr_99", "mfa_used": True})
 ```
 
 ### Pattern 2: Pure Native Python Logging (Downstream Modules)
-You only need to import and initialize the `cxlogger` SDK **once** at your application's entry point. Once the OTel handler is bound to Python's global registry, developers working in other files across the codebase can write standard native Python code without needing to import the SDK into their specific files.
+Import and configure `CoralogixOTelLogger` **once** at your entry point (e.g., `main.py`). Downstream modules can write standard Python `logging` code without requiring any SDK imports.
 
-**1. At the Application Entry Point (e.g., `main.py`):**
+**1. Application Entry Point (`main.py`):**
 ```python
 import logging
 from cxlogger import CoralogixOTelLogger
 
-# Set up your standard corporate logging
-logger = logging.getLogger("auth_service")
-logger.addHandler(logging.StreamHandler())
-
-# Initialize the SDK exactly ONCE to equip the global logger with the Coralogix handler
+# Set up logging and attach the Coralogix handler globally
 cx_plugin = CoralogixOTelLogger(
-    app_name="auth",
-    subsystem_name="api",
+    app_name="auth-api",
+    subsystem_name="database",
     logger_name="auth_service"
 )
 ```
 
-**2. Deep inside another project file (e.g., `lib/database.py`):**
+**2. Downstream Module (`lib/database.py`):**
 ```python
 import logging
-# Notice: No cxlogger import needed here!
+# No SDK imports needed in downstream files!
 
-# Grabs the exact same logger object equipped during startup
 logger = logging.getLogger("auth_service")
 
-# By using Python's native `extra` keyword, the OpenTelemetry background worker
-# automatically translates this into rich Coralogix JSON attributes!
+# Native `extra={"payload": ...}` is automatically translated into Coralogix JSON attributes
 logger.info(
-    "Data processed securely",
-    extra={"payload": {"bytes": 4096, "latency_ms": 120}}
+    "Database connection pool initialized",
+    extra={"payload": {"pool_size": 20, "db_region": "us-east-1"}}
 )
 ```
 
 ---
 
-## Tuning the Telemetry Transport
+## Telemetry Transport & Flushing
 
-OpenTelemetry utilizes unmanaged background worker threads to transmit data over the network. Export latency is fully under your control via the `flush_delay_ms` parameter in the constructor (defaults to `5000` ms).
-
-* **For long-running Daemons/Microservices:** Leave the default (`5000`). It optimizes network bandwidth by batching logs together over 5-second intervals.
-* **For ephemeral CI/CD automation scripts:** Set it low (e.g., `200`) and wrap the execution in a Context Manager (`with` block). This ensures high-throughput execution and guarantees a synchronous network flush before the container dies.
+* **Asynchronous Batching:** OpenTelemetry collects logs in memory and exports them every `flush_delay_ms` milliseconds (default: `5000` ms) using a background worker thread.
+* **Synchronous Flushing:** Calling `cx_logger.flush()` forces an immediate, synchronous flush of the batch queue with a 30-second timeout window.
+* **Return Contract:** `flush()` returns a `Tuple[bool, str]`:
+  * `(True, "")` — Telemetry flushed and accepted by Coralogix gRPC endpoint without errors.
+  * `(False, "error message")` — Delivery failed, timed out, or encountered gRPC/authentication errors.
+* **Script Termination:** `cx_logger` automatically registers an `atexit` hook to attempt a final background flush when Python terminates normally.
 
 ---
 
-## Coralogix UI Rendering & Schema Alignment
+## What Happens Without Explicit `.flush()`?
 
-OpenTelemetry maps log messages directly to the OTLP protocol `body` block. However, when an OTel packet contains rich key-value lists, the Coralogix frontend UI column template bypasses the native protocol body and scans the custom attribute tree searching for a root-level key string to render as the main dashboard headline.
+If your application code does not explicitly call `cx_logger.flush()`, the SDK falls back to standard asynchronous "fire-and-forget" telemetry behavior:
 
-To guarantee crisp row readability out of the box, **this SDK intentionally injects a root-level `"message"` key inside your `attributes.payload` namespace.**
+* **Periodic Network Uploads:** The background thread continues to batch and send logs every `flush_delay_ms` automatically in the background.
+* **Automatic `atexit` Attempt:** When the Python interpreter exits cleanly, the registered `atexit` hook triggers a final best-effort flush before the process closes.
+* **No Pipeline Error Signals:** If network delivery fails, an invalid API key is supplied, or the endpoint is blocked, the script will exit successfully (`exit 0`). You will not receive inline return values or exceptions to trigger pipeline failures.
+* **Risk on Abrupt Termination:** If the process is forcefully killed (`SIGKILL`, `kill -9`), crashes via unhandled native errors, or is terminated by a container supervisor, queued logs within the `flush_delay_ms` window will be lost without an explicit flush.
 
-### A Note on Custom Infrastructure Schemas
-`message` is the standard anchor for string headers. However, user-defined metadata spaces in Coralogix are dynamic. If your enterprise infrastructure team has manually deleted or renamed the `"message"` field mapping inside your Coralogix account's **Schema Manager** settings, the Coralogix column template will fail to resolve the path. It will fall back to an automated guessing heuristic, causing your main grid layout to randomly alternate text.
+### Usage Recommendations
 
-Ensure `"message"` is preserved as a designated String field in your account's schema configuration to lock down uniform layout fidelity across your logs.
+* **Long-Running Services (Web APIs, Workers, Daemons):** Omit `.flush()`. Let the background worker thread and `atexit` hook stream logs naturally.
+* **Ephemeral Scripts & Compliance Pipelines (CI/CD, Audit Jobs):** Always call `flush()` explicitly to verify network delivery and fail execution if telemetry ingestion fails.
+
+---
+
+## UI Rendering & Schema Alignment
+
+OpenTelemetry maps log messages to the OTLP protocol `body` block. To ensure the Coralogix web console displays readable text headers in dashboard grids, this SDK automatically injects a root-level `"message"` key inside the `attributes.payload` namespace.
+
+> **Note:** Ensure `"message"` is designated as a String field in your Coralogix account's **Schema Manager** settings to maintain uniform column styling across all services.
 
 ---
 
 ## Fail-Safe Typing Enforcement
 
-To maintain perfectly predictable schemas across your team, the `payload` argument strictly expects a Python dictionary (`dict`).
+The `payload` argument strictly expects a standard Python dictionary (`dict`).
 
-If a developer mistakenly passes an invalid type (such as a list) into the `payload` parameter, the SDK safeguards your cluster: it **will not crash your runtime environment**. Instead, it intercepts the error, flags the log severity to `ERROR`, and routes a high-visibility structural misuse notification to your Coralogix dashboard.
+If an invalid type (such as a string or list) is passed into `payload`, the logger will not raise an unhandled exception or crash runtime execution. Instead, it catches the error, sets the log level to `ERROR`, and emits a structural misuse notification payload directly to your Coralogix dashboard.
 
 ---
 
 ## License
+
 Apache 2.0 License.
