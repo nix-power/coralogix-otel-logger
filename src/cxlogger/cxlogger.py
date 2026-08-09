@@ -170,6 +170,19 @@ class CoralogixOTelLogger:
         # Safely flush upon normal script termination
         atexit.register(self.flush)
 
+    def __repr__(self) -> str:
+        return (
+            f"CoralogixOTelLogger("
+            f"app_name={self.app_name!r}, "
+            f"subsystem_name={self.subsystem_name!r}, "
+            f"logger_name={self.logger_name!r}, "
+            f"api_key='***', "
+            f"domain={self.domain!r}, "
+            f"log_level={self.log_level_repr!r}, "
+            f"cert_path={self.cert_path!r}"
+            f")"
+        )
+
     def __str__(self) -> str:
         return f"<Coralogix Logger | App: {self.app_name} | Subsystem: {self.subsystem_name} | Level: {self.log_level_repr}>"
 

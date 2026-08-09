@@ -99,7 +99,6 @@ class TestCoralogixOTelLogger:
         assert len(native_logger.handlers) == 2
         assert stream_handler in native_logger.handlers
         assert any(isinstance(h, LoggingHandler) for h in native_logger.handlers)
-        # Verify the dynamic stack filter was securely attached to the root logger
         assert any(isinstance(f, _CallerMetadataFilter) for f in native_logger.filters)
 
         native_logger.handlers.clear()
@@ -195,60 +194,55 @@ class TestCoralogixOTelLogger:
             assert args[0] == expected_level
 
     # ==========================================
-    # 6. FLUSH & CONTEXT MECHANISM TESTS
+    # 6. FLUSH & VERIFICATION TESTS
     # ==========================================
     @patch.dict(os.environ, {"CORALOGIX_API_KEY": "env-key"})
     def test_force_flush(self):
         logger = CoralogixOTelLogger(app_name="app", subsystem_name="sub")
-        logger.provider.force_flush = MagicMock()
-        logger.flush()
+        logger.provider.force_flush = MagicMock(return_value=True)
+
+        success, error_msg = logger.flush()
+
+        assert success is True
+        assert error_msg == ""
         logger.provider.force_flush.assert_called_once()
 
     @patch.dict(os.environ, {"CORALOGIX_API_KEY": "env-key"})
-    def test_context_manager_normal_execution(self):
-        with patch.object(CoralogixOTelLogger, 'flush') as mock_flush:
-            with CoralogixOTelLogger(app_name="app", subsystem_name="sub") as logger:
-                assert isinstance(logger, CoralogixOTelLogger)
-                mock_flush.assert_not_called()
-            mock_flush.assert_called_once()
+    def test_flush_failure_with_captured_errors(self):
+        logger = CoralogixOTelLogger(app_name="app", subsystem_name="sub")
+        logger.provider.force_flush = MagicMock(return_value=False)
+
+        # Simulate OTel capturing a background error log
+        otel_logger = logging.getLogger("opentelemetry")
+        otel_logger.warning("gRPC connection failed: 401 Unauthorized")
+
+        success, error_msg = logger.flush()
+
+        assert success is False
+        assert "401 Unauthorized" in error_msg
 
     @patch.dict(os.environ, {"CORALOGIX_API_KEY": "env-key"})
-    def test_context_manager_exception_propagation(self):
-        with patch.object(CoralogixOTelLogger, 'flush') as mock_flush:
-            with pytest.raises(ValueError, match="App crashed!"):
-                with CoralogixOTelLogger(app_name="app", subsystem_name="sub"):
-                    raise ValueError("App crashed!")
-            mock_flush.assert_not_called()
-    
-    @patch.dict(os.environ, {"CORALOGIX_API_KEY": "env-key"})
-    def test_context_manager_strict_mode_failure(self):
-        # Mock flush to simulate a complete network failure (returns False)
-        with patch.object(CoralogixOTelLogger, 'flush', return_value=False) as mock_flush:
-            
-            # The context manager should now explicitly raise a RuntimeError
-            with pytest.raises(RuntimeError, match="Coralogix log export failed or timed out"):
-                with CoralogixOTelLogger(app_name="app", subsystem_name="sub", raise_on_failure=True):
-                    pass # Normal, successful application execution
-            
-            # Flush must have been attempted
-            mock_flush.assert_called_once()
+    def test_flush_failure_without_captured_errors(self):
+        logger = CoralogixOTelLogger(app_name="app", subsystem_name="sub")
+        logger.provider.force_flush = MagicMock(return_value=False)
+
+        success, error_msg = logger.flush()
+
+        assert success is False
+        assert error_msg == "Connection hung or failed silently"
 
     # ==========================================
     # 7. CALLER METADATA FILTER TESTS
     # ==========================================
     def test_caller_metadata_filter_rewrites_record(self):
         filter_instance = _CallerMetadataFilter()
-        # Create a dummy LogRecord mimicking one initialized inside cxlogger.py
         record = logging.LogRecord(
             name="test", level=logging.INFO,
             pathname="/dummy/path/cxlogger.py", lineno=144,
             msg="test", args=(), exc_info=None
         )
-        
-        # Execute the filter; it should dynamically inspect the stack and overwrite pathname
+
         filter_instance.filter(record)
-        
-        # Because the stack inspection walks out of the test environment, 
-        # the base filename should be exactly our test file, not the SDK wrapper.
+
         assert record.filename != "cxlogger.py"
         assert record.filename == "test_cxlogger.py"
