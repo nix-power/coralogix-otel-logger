@@ -9,8 +9,6 @@ from opentelemetry import _logs as otel_logs
 from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
-
-# Restored strictly to gRPC
 from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
 
 from .exceptions import CoralogixConfigurationError
@@ -127,7 +125,6 @@ class CoralogixOTelLogger:
             self.provider = LoggerProvider(resource=resource)
             otel_logs.set_logger_provider(self.provider)
 
-            # Restored back to the gRPC port 443 standard endpoint
             endpoint = f"https://ingress.{self.domain}:443"
 
             exporter_kwargs = {
@@ -160,15 +157,17 @@ class CoralogixOTelLogger:
             self._otel_handler = LoggingHandler(level=self.log_level_int, logger_provider=self.provider)
             self.logger.addHandler(self._otel_handler)
 
-        # Attach directly to the internal OTel logger to catch background gRPC errors
+        # Attach directly to the ROOT logger to catch all background OTel, gRPC, and transport warnings/errors
         self._error_capture = _OTelErrorCaptureHandler()
-        otel_internal_logger = logging.getLogger("opentelemetry")
-        otel_internal_logger.setLevel(logging.WARNING)
-        if not any(isinstance(h, _OTelErrorCaptureHandler) for h in otel_internal_logger.handlers):
-            otel_internal_logger.addHandler(self._error_capture)
+        root_logger = logging.getLogger()
+        if not any(isinstance(h, _OTelErrorCaptureHandler) for h in root_logger.handlers):
+            root_logger.addHandler(self._error_capture)
 
         # Safely flush upon normal script termination
         atexit.register(self.flush)
+
+    def __str__(self) -> str:
+        return f"<Coralogix Logger | App: {self.app_name} | Subsystem: {self.subsystem_name} | Level: {self.log_level_repr}>"
 
     def __repr__(self) -> str:
         return (
@@ -182,9 +181,6 @@ class CoralogixOTelLogger:
             f"cert_path={self.cert_path!r}"
             f")"
         )
-
-    def __str__(self) -> str:
-        return f"<Coralogix Logger | App: {self.app_name} | Subsystem: {self.subsystem_name} | Level: {self.log_level_repr}>"
 
     def _log(self, msg: str, payload: Dict[str, Any], level: Optional[str] = None, exc_info: ExcInfoType = None) -> None:
         emit_level = self._LEVEL_MAP.get(level.upper(), self.log_level_int) if level else self.log_level_int
@@ -236,29 +232,23 @@ class CoralogixOTelLogger:
         Returns:
             Tuple[bool, str]: (Success boolean, Exact Error String if it failed)
         """
-        # Imports done locally to prevent NameError during Python atexit teardown sequence
-        import sys
-
         if not (hasattr(self, 'provider') and hasattr(self.provider, 'force_flush')):
             return True, ""
 
-        # Clear any errors from previous background attempts
-        if hasattr(self, '_error_capture'):
-            self._error_capture.errors.clear()
-
-        # Trigger flush, giving the gRPC exporter up to 30 seconds to connect and upload
+        # 1. Trigger the flush (flushes queued items; background thread errors accumulate in _error_capture)
         success = self.provider.force_flush(timeout_millis=30000)
 
-        # Check if our interceptor caught any errors
+        # 2. Check if the interceptor caught ANY background or flush-time errors
         has_errors = hasattr(self, '_error_capture') and len(self._error_capture.errors) > 0
 
-        # If OTel reports success AND no errors were caught, we are good!
+        # 3. If OTel reports success AND no errors were caught anywhere, return success
         if success and not has_errors:
             return True, ""
 
-        # Grab the exact error from the OTel gRPC library
+        # 4. Extract captured error details and clear them AFTER reading
         if has_errors:
             exact_error = " | ".join(self._error_capture.errors)
+            self._error_capture.errors.clear()
         else:
             exact_error = "Connection hung or failed silently"
 
