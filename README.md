@@ -1,21 +1,17 @@
 # Coralogix OTel Logger
 
-A production-grade, highly resilient OpenTelemetry (OTel) logger for Python applications sending structured data to Coralogix via gRPC.
+A lightweight Python logging wrapper for sending structured application logs directly to Coralogix through OpenTelemetry OTLP/gRPC.
 
-Based on [Official Coralogix Documentation](https://coralogix.com/docs/integrations/sdks/python-sdk/)
+The package connects Python's standard `logging` framework to the OpenTelemetry logging SDK while supporting:
 
-This package is designed to solve the common pitfalls of enterprise OTel deployments, acting as a drop-in integration that natively complements standard structured telemetry workflows without breaking existing console or file logs.
+- structured dictionary payloads
+- asynchronous batching
+- explicit flushing
+- existing Python logger integration
+- accurate caller metadata
+- direct OTel/gRPC exporter errors on stdout
 
----
-
-## Why This Exists
-
-When deploying OTel in corporate environments, engineers typically run into critical infrastructure roadblocks. This logger handles them automatically:
-
-1. **Additive Handler Architecture:** Instead of forcing you to manage two separate logging pipelines (one for `stdout` and one for Coralogix), this SDK seamlessly injects itself into any existing standard Python logger.
-2. **Deterministic Schemas via `extra`:** Raw JSON dumped to standard out causes mapping conflicts in database backends. This logger preserves clean, human-readable terminal output while routing deep structured metadata as OpenTelemetry attributes via Python's native `extra` mechanism.
-3. **Accurate Caller Metadata:** Solves the common "wrapper trap" by dynamically traversing execution stacks to bypass the SDK wrapper methods. Logs will accurately report the exact file, function, and line number of your application code, completely immune to interactive shells like Jupyter/IPython.
-4. **Global State Conflicts:** Safely guards OpenTelemetry singletons to prevent network leaks and duplication in containerized environments.
+Based on the official [Coralogix Python OpenTelemetry SDK](https://coralogix.com/docs/integrations/sdks/python-sdk/) integration model.
 
 ---
 
@@ -27,113 +23,629 @@ pip install coralogix-otel-logger
 
 ---
 
-## Environment Configuration
+## Quick Start
 
-You can leverage native infrastructure environment variables to configure the SDK automatically:
+```python
+from cxlogger import CoralogixOTelLogger
 
-| Environment Variable | Expected Values | Behavior |
+
+cx_logger = CoralogixOTelLogger(
+    app_name="example-service",
+    subsystem_name="events",
+    api_key="your-coralogix-api-key"
+)
+
+payload = {
+    "environment": "production",
+    "request_id": "req-1042",
+    "status": "completed"
+}
+
+cx_logger.info(
+    "Request processing completed",
+    payload=payload
+)
+
+cx_logger.flush()
+---
+
+## Configuration
+
+```python
+CoralogixOTelLogger(
+    app_name,
+    subsystem_name,
+    logger_name=None,
+    api_key=None,
+    domain=None,
+    log_level="info",
+    flush_delay_ms=5000,
+    cert_path=None
+)
+```
+
+| Parameter | Default | Description |
 | :--- | :--- | :--- |
-| `CORALOGIX_API_KEY` | `str` (e.g., `cx-...`) | The private Send-Your-Data administrative token. Used automatically if `api_key` is omitted. |
-| `CORALOGIX_REGION` | `eu1`, `eu2`, `us1`, `us2`, `us3`, `ap1`, `ap2`, `ap3` | Automatically standardizes and resolves the target endpoint to `https://ingress.{region}.coralogix.com:443`. |
+| `app_name` | required | Coralogix application name. |
+| `subsystem_name` | required | Coralogix subsystem name. |
+| `logger_name` | `cx_{app_name}_{subsystem_name}` | Python logger name. Can also reference an existing logger. |
+| `api_key` | `CORALOGIX_API_KEY` | Coralogix API key. |
+| `domain` | derived from region | Coralogix domain such as `eu2.coralogix.com`. |
+| `log_level` | `info` | Minimum Python logging level. |
+| `flush_delay_ms` | `5000` | OTel batch scheduling delay in milliseconds. |
+| `cert_path` | `None` | Optional TLS certificate file. |
+
+If no API key is supplied through either the constructor or environment, initialization raises `CoralogixConfigurationError`.
 
 ---
 
-## Integration Patterns
+## Environment Variables
 
-Because this wrapper is non-destructive, your development team can adopt it using either a clean abstraction or pure zero-dependency Python code.
+| Variable | Example | Description |
+| :--- | :--- | :--- |
+| `CORALOGIX_API_KEY` | `cx-...` | Used if `api_key` is omitted. |
+| `CORALOGIX_REGION` | `eu1`, `eu2`, `us1` | Used to build the Coralogix endpoint. Defaults to `US1`. |
 
-### Pattern 1: The Unified Wrapper (Clean Syntax)
-Initialize the SDK targeting your application's existing logger name. The wrapper will safely adopt it. Your terminal stays clean, and Coralogix gets the rich `payload`.
+Example:
 
-```python
-import logging
-from cxlogger import CoralogixOTelLogger
-
-# 1. Your standard corporate logging setup
-logger = logging.getLogger("auth_service")
-logger.addHandler(logging.StreamHandler())
-
-# 2. Additive initialization targeting your exact logger
-with CoralogixOTelLogger(
-    app_name="ldap-mgr",
-    subsystem_name="audit",
-    logger_name="auth_service"
-) as cx_logger:
-
-    audit_data = {"user": "alex_admin", "status": "verified"}
-
-    # Outputs clean text to terminal: "[INFO] Auth process completed"
-    # Streams structured JSON to Coralogix containing the audit_data attributes
-    cx_logger.info("Auth process completed", payload=audit_data)
+```bash
+export CORALOGIX_API_KEY="cx-..."
+export CORALOGIX_REGION="eu2"
 ```
 
-### Pattern 2: Pure Native Python Logging (Downstream Modules)
-You only need to import and initialize the `cxlogger` SDK **once** at your application's entry point. Once the OTel handler is bound to Python's global registry, developers working in other files across the codebase can write standard native Python code without needing to import the SDK into their specific files.
+The resulting endpoint is:
 
-**1. At the Application Entry Point (e.g., `main.py`):**
+```text
+https://ingress.eu2.coralogix.com:443
+```
+
+An explicit `domain` overrides `CORALOGIX_REGION`.
+
+---
+
+## Logging API
+
+The wrapper exposes the standard logging levels:
+
 ```python
-import logging
-from cxlogger import CoralogixOTelLogger
+cx_logger.debug(message, payload=None, exc_info=None)
+cx_logger.info(message, payload=None, exc_info=None)
+cx_logger.warning(message, payload=None, exc_info=None)
+cx_logger.error(message, payload=None, exc_info=None)
+cx_logger.critical(message, payload=None, exc_info=None)
+```
 
-# Set up your standard corporate logging
-logger = logging.getLogger("auth_service")
-logger.addHandler(logging.StreamHandler())
+Example:
 
-# Initialize the SDK exactly ONCE to equip the global logger with the Coralogix handler
-cx_plugin = CoralogixOTelLogger(
-    app_name="auth",
-    subsystem_name="api",
-    logger_name="auth_service"
+```python
+cx_logger.info(
+    "Task completed",
+    payload={
+        "task_id": "task-42",
+        "duration_ms": 187,
+        "result": "success"
+    }
 )
 ```
 
-**2. Deep inside another project file (e.g., `lib/database.py`):**
+The wrapper automatically includes the log message inside the structured payload:
+
+```json
+{
+    "message": "Task completed",
+    "task_id": "task-42",
+    "duration_ms": 187,
+    "result": "success"
+}
+```
+
+---
+
+## Structured Payloads
+
+`payload` should be a Python dictionary:
+
+```python
+cx_logger.info(
+    "Object processed",
+    payload={
+        "object_id": "obj-123",
+        "region": "us-east-1",
+        "cached": False
+    }
+)
+```
+
+Internally, the dictionary is attached to the Python `LogRecord` using:
+
+```python
+extra={"payload": payload}
+```
+
+This preserves normal Python logging while adding structured metadata for OpenTelemetry.
+
+---
+
+## Invalid Payload Types
+
+If `payload` is not a dictionary:
+
+```python
+cx_logger.info(
+    "Object processed",
+    payload="unexpected string"
+)
+```
+
+the wrapper does not crash.
+
+Instead, the event is converted to `ERROR` level and includes diagnostic information similar to:
+
+```json
+{
+    "event_type": "logger_payload_type_error",
+    "logger_warning": "Passed an invalid payload type (str). Expected 'dict'.",
+    "rejected_raw_payload": "unexpected string"
+}
+```
+
+The rejected value is limited to 500 characters.
+
+---
+
+## JSON Serialization Validation
+
+Before emitting an event, the wrapper validates the structured payload with:
+
+```python
+json.dumps(payload)
+```
+
+If the payload contains an unsupported object, the wrapper emits a fallback error event instead of allowing serialization failure to interrupt the application.
+---
+
+## Existing Python Logger Integration
+
+Python returns the same `Logger` object for the same logger name:
+
 ```python
 import logging
-# Notice: No cxlogger import needed here!
 
-# Grabs the exact same logger object equipped during startup
-logger = logging.getLogger("auth_service")
 
-# By using Python's native `extra` keyword, the OpenTelemetry background worker
-# automatically translates this into rich Coralogix JSON attributes!
+logger_a = logging.getLogger("example_service")
+logger_b = logging.getLogger("example_service")
+
+assert logger_a is logger_b
+```
+
+This allows Coralogix export to be attached to an already configured application logger.
+
+Example:
+
+```python
+import logging
+import sys
+
+from cxlogger import CoralogixOTelLogger
+
+
+logger = logging.getLogger("example_service")
+logger.setLevel(logging.INFO)
+
+console_handler = logging.StreamHandler(sys.stdout)
+logger.addHandler(console_handler)
+
+cx_logger = CoralogixOTelLogger(
+    app_name="example-service",
+    subsystem_name="application",
+    logger_name="example_service"
+)
+```
+
+The logger now has two handlers:
+
+```text
+Logger("example_service")
+        │
+        ├── StreamHandler
+        │       ↓
+        │     stdout
+        │
+        └── OpenTelemetry LoggingHandler
+                ↓
+             Coralogix
+```
+
+A normal call:
+
+```python
+logger.info("Service started")
+```
+
+is therefore processed by both handlers.
+
+The package does not remove existing application handlers.
+
+---
+
+## Native Logging From Other Modules
+
+Once `CoralogixOTelLogger` is initialized for a named logger, other modules can use standard Python logging directly.
+
+### Application initialization
+
+We create a cx_logger as logger name "example_service" and then we natively use it in another modules of the same
+python project by logger_name.
+
+```python
+from cxlogger import CoralogixOTelLogger
+
+
+cx_logger = CoralogixOTelLogger(
+    app_name="example-service",
+    subsystem_name="application",
+    logger_name="example_service"
+)
+```
+
+### Another module
+
+```python
+import logging
+
+
+logger = logging.getLogger("example_service")
+
 logger.info(
-    "Data processed securely",
-    extra={"payload": {"bytes": 4096, "latency_ms": 120}}
+    "Connection pool initialized",
+    extra={
+        "payload": {
+            "pool_size": 20,
+            "region": "us-east-1"
+        }
+    }
 )
+```
+
+No `cxlogger` import is required in the downstream module, it already has CoralogixOTelLogger logger object in registry initialized and ready to deliver.
+
+---
+
+## Asynchronous Batching
+
+The package uses OpenTelemetry's `BatchLogRecordProcessor`.
+
+Normal log calls are therefore asynchronous:
+
+```text
+logger.info(...)
+    ↓
+LogRecord
+    ↓
+OTel
+    ↓
+in-memory queue
+    ↓
+application continues
+```
+
+A background worker exports queued records to Coralogix.
+
+The default scheduling delay is:
+
+```text
+5000 ms
+```
+
+and can be changed using:
+
+```python
+flush_delay_ms=1000
+```
+
+Batching reduces the need for a network request on every individual log event.
+
+---
+
+## Explicit `flush()`
+
+The wrapper provides:
+
+```python
+flush_success = cx_logger.flush()
+```
+
+`flush()` calls OpenTelemetry:
+
+```python
+self.provider.force_flush(
+    timeout_millis=30_000
+)
+```
+
+and returns a boolean.
+
+### Return Value
+
+```text
+True
+```
+
+means the OTel `force_flush()` operation completed within the timeout.
+
+```text
+False
+```
+
+means the flush did not complete within the 30-second timeout.
+
+Example:
+
+```python
+cx_logger.info(
+    "Final result generated",
+    payload={"result_id": "result-123"}
+)
+
+if not cx_logger.flush():
+    print("OpenTelemetry flush timed out")
+```
+
+### Important
+
+`flush()` is not a per-event acknowledgement API.
+
+A return value of `True` means the OpenTelemetry flush operation completed. It should not be interpreted as a transactional guarantee that one specific record has been permanently stored by Coralogix.
+
+---
+
+## When to Use `flush()`
+
+For long-running applications, normally let the batch processor work asynchronously:
+
+```python
+cx_logger.info("Request started")
+cx_logger.info("Request completed")
+```
+
+Calling `flush()` after every log event removes much of the benefit of batching.
+
+Explicit flushing is useful for:
+
+- short-lived scripts
+- CLI tools
+- CI/CD jobs
+- important final events
+- application paths that should not wait for the regular batch interval
+
+Example:
+
+```python
+cx_logger.info(
+    "Job completed",
+    payload={"job_id": "job-123"}
+)
+
+if not cx_logger.flush():
+    print("Failed to complete OTel flush before timeout")
 ```
 
 ---
 
-## Tuning the Telemetry Transport
+## OTel and gRPC Errors
 
-OpenTelemetry utilizes unmanaged background worker threads to transmit data over the network. Export latency is fully under your control via the `flush_delay_ms` parameter in the constructor (defaults to `5000` ms).
+Network communication is performed by the OpenTelemetry OTLP/gRPC exporter.
 
-* **For long-running Daemons/Microservices:** Leave the default (`5000`). It optimizes network bandwidth by batching logs together over 5-second intervals.
-* **For ephemeral CI/CD automation scripts:** Set it low (e.g., `200`) and wrap the execution in a Context Manager (`with` block). This ensures high-throughput execution and guarantees a synchronous network flush before the container dies.
+Exporter problems may include:
+
+```text
+UNAUTHENTICATED
+PERMISSION_DENIED
+UNAVAILABLE
+DEADLINE_EXCEEDED
+network failures
+OTLP/gRPC warnings
+```
+
+The wrapper configures the logger namespace:
+
+```text
+opentelemetry.exporter.otlp.proto.grpc
+```
+
+with a dedicated:
+
+```python
+logging.StreamHandler(sys.stdout)
+```
+
+at `WARNING` level.
+
+The error path is therefore:
+
+```text
+Coralogix / network error
+        ↓
+OTLPLogExporter
+        ↓
+OTel internal logger
+        ↓
+stdout
+```
+
+Example output:
+
+```text
+[opentelemetry.exporter.otlp.proto.grpc.exporter] ERROR: Failed to export logs ...
+```
+
+These diagnostics intentionally bypass the Coralogix pipeline.
 
 ---
 
-## Coralogix UI Rendering & Schema Alignment
+## Error Logger Isolation
 
-OpenTelemetry maps log messages directly to the OTLP protocol `body` block. However, when an OTel packet contains rich key-value lists, the Coralogix frontend UI column template bypasses the native protocol body and scans the custom attribute tree searching for a root-level key string to render as the main dashboard headline.
+The internal OTel/gRPC logger uses:
 
-To guarantee crisp row readability out of the box, **this SDK intentionally injects a root-level `"message"` key inside your `attributes.payload` namespace.**
+```python
+otel_grpc_logger.propagate = False
+```
 
-### A Note on Custom Infrastructure Schemas
-`message` is the standard anchor for string headers. However, user-defined metadata spaces in Coralogix are dynamic. If your enterprise infrastructure team has manually deleted or renamed the `"message"` field mapping inside your Coralogix account's **Schema Manager** settings, the Coralogix column template will fail to resolve the path. It will fall back to an automated guessing heuristic, causing your main grid layout to randomly alternate text.
+This prevents exporter failures from propagating to root or application handlers after they have been written to stdout.
 
-Ensure `"message"` is preserved as a designated String field in your account's schema configuration to lock down uniform layout fidelity across your logs.
+The intended behavior is:
+
+```text
+OTel exporter failure
+        ↓
+stdout
+        ↓
+STOP
+```
+
+This helps avoid duplicate messages or accidentally feeding transport errors back into the same telemetry pipeline.
 
 ---
 
-## Fail-Safe Typing Enforcement
+## Caller Metadata
 
-To maintain perfectly predictable schemas across your team, the `payload` argument strictly expects a Python dictionary (`dict`).
+Logging wrappers can make records appear to originate from the wrapper itself instead of the actual application code.
 
-If a developer mistakenly passes an invalid type (such as a list) into the `payload` parameter, the SDK safeguards your cluster: it **will not crash your runtime environment**. Instead, it intercepts the error, flags the log severity to `ERROR`, and routes a high-visibility structural misuse notification to your Coralogix dashboard.
+`CoralogixOTelLogger` installs `_CallerMetadataFilter`, which walks the Python stack and updates:
+
+```text
+record.pathname
+record.filename
+record.lineno
+record.funcName
+```
+
+to point to the actual caller.
+
+This allows Coralogix to display useful source metadata even when logging through the wrapper.
 
 ---
+
+## Exception Information
+
+All logging methods support `exc_info`.
+
+Example:
+
+```python
+try:
+    process_item()
+except Exception:
+    cx_logger.error(
+        "Failed to process item",
+        payload={
+            "item_id": "item-123"
+        },
+        exc_info=True
+    )
+```
+
+Exception information is passed through Python logging and into the OpenTelemetry pipeline.
+
+---
+
+## Log Levels
+
+Supported levels:
+
+| Input | Python Level |
+| :--- | :--- |
+| `DEBUG` | `logging.DEBUG` |
+| `INFO` | `logging.INFO` |
+| `WARNING` / `WARN` | `logging.WARNING` |
+| `ERROR` / `ERR` | `logging.ERROR` |
+| `CRITICAL` / `CRIT` | `logging.CRITICAL` |
+
+Input is case-insensitive.
+
+Unknown values fall back to `INFO`.
+
+---
+
+## OpenTelemetry Provider Reuse
+
+OpenTelemetry uses a process-wide `LoggerProvider`.
+
+The wrapper first checks:
+
+```python
+current_provider = otel_logs.get_logger_provider()
+```
+
+If an SDK `LoggerProvider` already exists, it is reused.
+
+Otherwise, the wrapper creates:
+
+```text
+Resource
+    ↓
+LoggerProvider
+    ↓
+BatchLogRecordProcessor
+    ↓
+OTLPLogExporter
+```
+
+This means the first configured provider effectively owns the process-level OTel logging pipeline.
+
+Applications that configure OpenTelemetry independently should be aware that an existing provider will be reused rather than replaced.
+
+---
+
+## Multiple Instances
+
+Creating multiple `CoralogixOTelLogger` objects with the same `logger_name` returns the same underlying Python logger.
+
+The wrapper checks whether an OpenTelemetry `LoggingHandler` is already attached before adding another one.
+
+It also avoids adding duplicate stdout handlers to the OTel/gRPC error logger.
+
+This prevents repeated log delivery caused by duplicate handlers.
+
+---
+
+## Recommended Usage
+
+### Long-running service
+
+```python
+cx_logger = CoralogixOTelLogger(
+    app_name="example-service",
+    subsystem_name="backend"
+)
+
+cx_logger.info(
+    "Service ready",
+    payload={"version": "1.4.0"}
+)
+```
+
+Let OTel batching handle normal delivery.
+
+### Short-lived process
+
+```python
+cx_logger = CoralogixOTelLogger(
+    app_name="example-job",
+    subsystem_name="worker"
+)
+
+cx_logger.info(
+    "Processing completed",
+    payload={"processed": 250}
+)
+
+if not cx_logger.flush():
+    raise RuntimeError("OpenTelemetry flush timed out")
+```
+---
+
 
 ## License
+
 Apache 2.0 License.
