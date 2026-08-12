@@ -1,9 +1,7 @@
 import os
 import sys
-import time
 import json
 import logging
-import atexit
 from typing import Dict, Any, Optional, Union
 
 from opentelemetry import _logs as otel_logs
@@ -18,11 +16,11 @@ from .exceptions import CoralogixConfigurationError
 _srcfile = os.path.normcase(logging._srcfile) if hasattr(logging, '_srcfile') else None
 ExcInfoType = Union[bool, tuple, Exception, None]
 
+
 class _CallerMetadataFilter(logging.Filter):
     """
     Dynamically walks the stack to find the true execution context,
     bypassing both the standard logging framework and this SDK's wrapper.
-    This guarantees accurate OpenTelemetry code.* attributes even in IPython/Jupyter.
     """
     def filter(self, record):
         try:
@@ -32,16 +30,11 @@ class _CallerMetadataFilter(logging.Filter):
                 filename = os.path.normcase(co.co_filename)
                 base_name = os.path.basename(filename)
 
-                # 1. Is this frame part of the native Python logging library?
                 is_logging = (filename == _srcfile)
-
-                # 2. Is this frame part of our SDK?
-                # (Checks file name for prod, and class instance for IPython/Jupyter)
                 f_self = f.f_locals.get('self')
                 is_sdk_class = f_self is not None and f_self.__class__.__name__ in ('CoralogixOTelLogger', '_CallerMetadataFilter')
                 is_wrapper_file = base_name.startswith('cxlogger.py')
 
-                #3. If the frame is NEITHER the logging module NOR our SDK, we found the true caller!
                 if not is_logging and not is_sdk_class and not is_wrapper_file:
                     record.pathname = co.co_filename
                     record.filename = base_name
@@ -51,7 +44,7 @@ class _CallerMetadataFilter(logging.Filter):
 
                 f = f.f_back
         except Exception:
-            pass # Fail safely, preserving the original record if inspection is blocked
+            pass
         return True
 
 
@@ -81,14 +74,12 @@ class CoralogixOTelLogger:
         domain: Optional[str] = None,
         log_level: str = "info",
         flush_delay_ms=5000,
-        cert_path: Optional[str] = None,
-        raise_on_failure: bool = False
+        cert_path: Optional[str] = None
     ):
         self.app_name = app_name
         self.subsystem_name = subsystem_name
         self.logger_name = logger_name or f"cx_{app_name}_{subsystem_name}"
         self.cert_path = cert_path
-        self.raise_on_failure = raise_on_failure
 
         effective_api_key = api_key or os.environ.get("CORALOGIX_API_KEY")
         if not effective_api_key:
@@ -98,17 +89,45 @@ class CoralogixOTelLogger:
             )
 
         if domain is None:
-            env_region = os.environ.get("CORALOGIX_REGION")
-            if env_region:
-                self.domain = f"{env_region.lower()}.coralogix.com"
-            else:
-                self.domain = "us1.coralogix.com"
+            env_region = os.environ.get("CORALOGIX_REGION") or 'US1'
+            self.domain = (
+                f"{env_region.lower()}.coralogix.com"
+            )
         else:
             self.domain = domain
 
         self.log_level_repr = log_level.upper()
-        self.log_level_int = self._LEVEL_MAP.get(self.log_level_repr, logging.INFO)
+        self.log_level_int = self._LEVEL_MAP.get(
+            self.log_level_repr,
+            logging.INFO
+        )
 
+        # Configure or reuse OTel OTLP/gRPC internal warnings/errors logging pipeline for direct stdout output.
+        otel_grpc_logger = logging.getLogger(
+            "opentelemetry.exporter.otlp.proto.grpc"
+        )
+
+        otel_grpc_logger.setLevel(logging.WARNING)
+        otel_grpc_logger.propagate = False
+
+        has_stdout_handler = any(
+            isinstance(handler, logging.StreamHandler)
+            and handler.stream is sys.stdout
+            for handler in otel_grpc_logger.handlers
+        )
+
+        if not has_stdout_handler:
+            stdout_handler = logging.StreamHandler(sys.stdout)
+            stdout_handler.setLevel(logging.WARNING)
+            stdout_handler.setFormatter(
+                logging.Formatter(
+                    "[%(name)s] %(levelname)s: %(message)s"
+                )
+            )
+            otel_grpc_logger.addHandler(stdout_handler)
+
+
+        # Configure or reuse the OpenTelemetry logging pipeline.
         current_provider = otel_logs.get_logger_provider()
 
         if isinstance(current_provider, LoggerProvider):
@@ -117,8 +136,9 @@ class CoralogixOTelLogger:
             resource = Resource.create({
                 "cx.application.name": self.app_name,
                 "cx.subsystem.name": self.subsystem_name,
-                "service.name": f"{app_name}-logger"
+                "service.name": f"{self.app_name}-logger"
             })
+
             self.provider = LoggerProvider(resource=resource)
             otel_logs.set_logger_provider(self.provider)
 
@@ -126,12 +146,16 @@ class CoralogixOTelLogger:
 
             exporter_kwargs = {
                 "endpoint": endpoint,
-                "headers": {"authorization": f"Bearer {effective_api_key}"}
+                "headers": {
+                    "authorization": f"Bearer {effective_api_key}"
+                }
             }
+
             if self.cert_path and os.path.exists(self.cert_path):
                 exporter_kwargs["certificate_file"] = self.cert_path
 
             exporter = OTLPLogExporter(**exporter_kwargs)
+
             self.provider.add_log_record_processor(
                 BatchLogRecordProcessor(
                     exporter,
@@ -141,39 +165,29 @@ class CoralogixOTelLogger:
                 )
             )
 
+        # Application logger -> OpenTelemetry logging pipeline.
         self.logger = logging.getLogger(self.logger_name)
         self.logger.setLevel(self.log_level_int)
 
-        # Attach the dynamic stack filter to correct caller metadata
-        if not any(isinstance(f, _CallerMetadataFilter) for f in self.logger.filters):
+        # Attach the dynamic stack filter to correct caller metadata.
+        if not any(
+            isinstance(f, _CallerMetadataFilter)
+            for f in self.logger.filters
+        ):
             self.logger.addFilter(_CallerMetadataFilter())
 
-        has_otel_handler = any(isinstance(h, LoggingHandler) for h in self.logger.handlers)
+        # Python logging -> OpenTelemetry pipeline.
+        has_otel_handler = any(
+            isinstance(h, LoggingHandler)
+            for h in self.logger.handlers
+        )
+
         if not has_otel_handler:
-            handler = LoggingHandler(level=self.log_level_int, logger_provider=self.provider)
-            self.logger.addHandler(handler)
-
-        atexit.register(self.flush)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type is not None:
-            return False
-
-        flush_success = self.flush()
-
-        if not flush_success and self.raise_on_failure:
-            raise RuntimeError(
-                f"Coralogix log export failed or timed out for {self.app_name}/{self.subsystem_name}."
+            self._otel_handler = LoggingHandler(
+                level=self.log_level_int,
+                logger_provider=self.provider
             )
-
-        # Ensure resources are completely released
-        if hasattr(self, 'provider') and hasattr(self.provider, 'shutdown'):
-            self.provider.shutdown()
-
-        return True
+            self.logger.addHandler(self._otel_handler)
 
     def __str__(self) -> str:
         return f"<Coralogix Logger | App: {self.app_name} | Subsystem: {self.subsystem_name} | Level: {self.log_level_repr}>"
@@ -192,12 +206,7 @@ class CoralogixOTelLogger:
         )
 
     def _log(self, msg: str, payload: Dict[str, Any], level: Optional[str] = None, exc_info: ExcInfoType = None) -> None:
-        """
-        Routes the clean plaintext message to native handlers, while attaching the
-        dynamic structured payload to the OTel attribute pipeline via native `extra`.
-        """
         emit_level = self._LEVEL_MAP.get(level.upper(), self.log_level_int) if level else self.log_level_int
-
         try:
             json.dumps(payload)
             self.logger.log(emit_level, msg, extra={"payload": payload}, exc_info=exc_info)
@@ -209,14 +218,10 @@ class CoralogixOTelLogger:
                     "app": self.app_name
                 }
             }
-            self.logger.error("Serialization Error", extra=fallback_extra, exc_info=exc_info)
+            self.logger.error("Serialization Error", extra=fallback_extra, exc_info=e)
 
     def _transform(self, level: str, msg: str, payload: Optional[Dict[str, Any]] = None, exc_info: ExcInfoType = None) -> None:
-        """
-        Validates structure to eliminate platform rendering ambiguity and routes to _log.
-        """
         safe_payload = {"message": msg}
-
         if payload is not None:
             if isinstance(payload, dict):
                 safe_payload.update(payload)
@@ -227,17 +232,16 @@ class CoralogixOTelLogger:
                     "rejected_raw_payload": str(payload)[:500]
                 })
                 level = "ERROR"
-
         self._log(msg, safe_payload, level=level, exc_info=exc_info)
 
-    def debug(self, msg: str, payload: Optional[Dict[str, Any]] = None) -> None:
-        self._transform("DEBUG", msg, payload)
+    def debug(self, msg: str, payload: Optional[Dict[str, Any]] = None, exc_info: ExcInfoType = None) -> None:
+        self._transform("DEBUG", msg, payload, exc_info=exc_info)
 
-    def info(self, msg: str, payload: Optional[Dict[str, Any]] = None) -> None:
-        self._transform("INFO", msg, payload)
+    def info(self, msg: str, payload: Optional[Dict[str, Any]] = None, exc_info: ExcInfoType = None) -> None:
+        self._transform("INFO", msg, payload, exc_info=exc_info)
 
-    def warning(self, msg: str, payload: Optional[Dict[str, Any]] = None) -> None:
-        self._transform("WARNING", msg, payload)
+    def warning(self, msg: str, payload: Optional[Dict[str, Any]] = None, exc_info: ExcInfoType = None) -> None:
+        self._transform("WARNING", msg, payload, exc_info=exc_info)
 
     def error(self, msg: str, payload: Optional[Dict[str, Any]] = None, exc_info: ExcInfoType = None) -> None:
         self._transform("ERROR", msg, payload, exc_info=exc_info)
@@ -245,29 +249,19 @@ class CoralogixOTelLogger:
     def critical(self, msg: str, payload: Optional[Dict[str, Any]] = None, exc_info: ExcInfoType = None) -> None:
         self._transform("CRITICAL", msg, payload, exc_info=exc_info)
 
-    def flush(self, max_attempts: int = 3, backoff_seconds: float = 2.0) -> bool:
+    def flush(self) -> bool:
         """
-        Forces an immediate flush of the telemetry pipeline.
-        Retries up to `max_attempts` times if delivery fails.
-        Returns True if successful, False if all attempts fail.
+        Force all queued OpenTelemetry logs to be exported.
+        Returns:
+            bool: True if force_flush completed within the timeout,
+                False if the flush timeout was exceeded.
         """
-        if not (hasattr(self, 'provider') and hasattr(self.provider, 'force_flush')):
+        if not (
+            hasattr(self, "provider")
+            and hasattr(self.provider, "force_flush")
+        ):
             return True
 
-        for attempt in range(1, max_attempts + 1):
-            # Using timeout_millis=30000 gives each attempt a 30-second window
-            success = self.provider.force_flush(timeout_millis=30000)
-
-            if success:
-                return True
-
-            if attempt < max_attempts:
-                # Log a native Python warning so the developer sees the retry happening in their console
-                print(
-                    f"Coralogix flush attempt {attempt}/{max_attempts} failed. "
-                    f"Retrying in {backoff_seconds} seconds...",
-                    file=sys.stderr
-                )
-                time.sleep(backoff_seconds)
-
-        return False
+        return self.provider.force_flush(
+            timeout_millis=30_000
+        )
