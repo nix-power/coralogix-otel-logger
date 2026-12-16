@@ -6,7 +6,7 @@ from unittest.mock import patch, MagicMock
 
 from cxlogger.cxlogger import CoralogixOTelLogger, _CallerMetadataFilter
 from cxlogger.exceptions import CoralogixConfigurationError
-from opentelemetry.sdk._logs import LoggingHandler
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
 
 
 class _FakeLoggerProvider:
@@ -305,10 +305,14 @@ class TestCoralogixOTelLogger:
 
         assert stream_handler in native_logger.handlers
 
-        assert sum(
-            isinstance(handler, LoggingHandler)
+        otel_handlers = [
+            handler
             for handler in native_logger.handlers
-        ) == 1
+            if isinstance(handler, LoggingHandler)
+        ]
+
+        assert len(otel_handlers) == 1
+        assert otel_handlers[0]._log_code_attributes is True
 
         assert any(
             isinstance(
@@ -746,7 +750,23 @@ class TestCoralogixOTelLogger:
         assert logger.flush() is True
 
     # ==========================================
-    # 8. CALLER METADATA FILTER TESTS
+    # 8. OTEL API COMPATIBILITY
+    # ==========================================
+
+    def test_import_uses_no_deprecated_otel_modules(self):
+        import subprocess
+
+        # Scoped to cxlogger.cxlogger: upstream OTel packages may still raise their own deprecations.
+        result = subprocess.run(
+            [sys.executable, "-W", "error::DeprecationWarning:cxlogger.cxlogger", "-c", "import cxlogger"],
+            capture_output=True,
+            text=True
+        )
+
+        assert result.returncode == 0, result.stderr
+
+    # ==========================================
+    # 9. CALLER METADATA FILTER TESTS
     # ==========================================
 
     def test_caller_metadata_filter_rewrites_record(

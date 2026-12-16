@@ -4,11 +4,12 @@ import json
 import logging
 from typing import Dict, Any, Optional, Union
 
-from opentelemetry import _logs as otel_logs
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from opentelemetry import logs as otel_logs
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
+from opentelemetry.exporter.otlp.proto.grpc.log_exporter import OTLPLogExporter
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
 
 from .exceptions import CoralogixConfigurationError
 
@@ -185,7 +186,8 @@ class CoralogixOTelLogger:
         if not has_otel_handler:
             self._otel_handler = LoggingHandler(
                 level=self.log_level_int,
-                logger_provider=self.provider
+                logger_provider=self.provider,
+                log_code_attributes=True
             )
             self.logger.addHandler(self._otel_handler)
 
